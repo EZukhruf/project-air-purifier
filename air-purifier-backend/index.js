@@ -48,7 +48,10 @@ let latestState = {
     error: 'OK',
   },
   prediksi: {
-    kelas: 'Normal',
+  kelas: 'Aman',
+  kondisi: 'Menunggu data sensor',
+  kluster: 2,
+  statusCode: 0,
   },
   diperbarui: new Date().toISOString(),
 };
