@@ -5,6 +5,7 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const mqtt = require('mqtt');
 const { InfluxDB, Point } = require('@influxdata/influxdb-client');
+const { predictAirQuality } = require("./mlClassifier");
 
 const app = express();
 app.use(cors());
@@ -167,6 +168,45 @@ mqttClient.on('message', (topic, message) => {
         gas_ppm_est: gasPpm,
       };
 
+      // --- INTEGRASI MACHINE LEARNING (K-MEANS) ---
+      // Ambil adc_debu jika dikirim ESP32, atau konversi balik dari debu_ugm3 jika belum ada
+      const estimasiAdcDebu =
+        data.adc_debu ??
+        data.debu_adc ??
+        Math.max(0, (((Number(data.debu_ugm3) || 0) / 1000 + 0.1) / 0.17) * (4095 / 3.3));
+
+      const hasilMl = predictAirQuality({
+        adc_debu: estimasiAdcDebu,
+        adc_mq135: data.mq135_adc,
+        adc_mq7: data.mq7_adc,
+        temp: data.suhu_c,
+        hum: data.rh_persen,
+      });
+
+      // Simpan hasil prediksi ke latestState agar langsung terbaca oleh GET /api/status
+      latestState.prediksi = {
+        kelas: hasilMl.statusText,        // "Aman", "Waspada", atau "Bahaya"
+        kondisi: hasilMl.condition,       // "Udara Bersih", "Lembap / Uap Air", "Bau Kimia / Parfum", atau "Asap Rokok"
+        kluster: hasilMl.clusterId,       // 0, 1, 2, atau 3
+        statusCode: hasilMl.statusCode,   // 0, 1, atau 2
+      };
+
+      // Jika mode AUTO, kirim perintah otomatis ke ESP32 sesuai topik cmd/{target} yang sudah ada
+      if (latestState.status.mode === 'AUTO') {
+        const targetKipas = hasilMl.recommendedAction.fan ? 'ON' : 'OFF';
+        const targetUv = hasilMl.recommendedAction.uv ? 'ON' : 'OFF';
+
+        if (Boolean(latestState.status.kipas) !== hasilMl.recommendedAction.fan) {
+          mqttClient.publish('purifier/sti-kel1-ap01/cmd/kipas', targetKipas, { qos: 1, retain: true });
+        }
+        // Nyalakan UV hanya jika status Bahaya DAN penutup tertutup (lapisan keamanan tambahan)
+        if (Boolean(latestState.status.uv) !== hasilMl.recommendedAction.uv) {
+          const amanNyalakanUv = hasilMl.recommendedAction.uv && latestState.status.penutup_tertutup;
+          mqttClient.publish('purifier/sti-kel1-ap01/cmd/uv', amanNyalakanUv ? 'ON' : 'OFF', { qos: 1, retain: false });
+        }
+      }
+      // --- AKHIR INTEGRASI ML ---
+
       if (writeApi) {
         const p = new Point('telemetri')
           .tag('perangkat', 'ap01')
@@ -176,6 +216,13 @@ mqttClient.on('message', (topic, message) => {
           .floatField('suhu_c', Number(data.suhu_c))
           .floatField('rh_persen', Number(data.rh_persen));
         writeApi.writePoint(p);
+
+        const pPred = new Point('prediksi')
+          .tag('perangkat', 'ap01')
+          .stringField('kelas', hasilMl.statusText)
+          .stringField('kondisi', hasilMl.condition)
+          .intField('kluster', hasilMl.clusterId);
+        writeApi.writePoint(pPred);
       }
     } else if (topic === 'purifier/sti-kel1-ap01/status') {
       const st = JSON.parse(text);
