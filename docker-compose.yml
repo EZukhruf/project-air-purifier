@@ -1,0 +1,35 @@
+services:
+  backend:
+    build:
+      context: ./air-purifier-backend
+      dockerfile: Dockerfile
+    container_name: purifier-backend
+    restart: always
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+      # Override CORS_ORIGIN dari .env agar cocok untuk dev (:3000) & Docker (:80)
+      CORS_ORIGIN: "http://localhost,http://127.0.0.1,http://localhost:80,http://localhost:3000,http://127.0.0.1:3000"
+    env_file:
+      - ./air-purifier-backend/.env
+    ports:
+      - "4000:4000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  web:
+    build:
+      context: ./air-purifier-web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:4000/api
+    container_name: purifier-web
+    restart: always
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+    ports:
+      - "80:3000"
+    depends_on:
+      backend:
+        condition: service_healthy

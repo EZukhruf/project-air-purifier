@@ -1,5 +1,3 @@
-// air-purifier-backend/mlClassifier.js
-
 // Urutan fitur wajib sama dengan saat training:
 // [adc_debu, adc_mq135, adc_mq7, temp, hum]
 const SCALER_MEAN = [

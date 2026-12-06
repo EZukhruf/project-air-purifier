@@ -1,0 +1,30 @@
+# Dependencies & build artifacts
+**/node_modules
+**/.next
+**/out
+**/build
+**/.turbo
+
+# VCS & Docker metadata
+**/.git
+**/.gitignore
+**/.dockerignore
+
+# Environment & secrets
+**/.env
+**/.env.*
+!**/.env.example
+
+# Logs, cache & OS temp
+**/*.log
+**/npm-debug.log*
+**/.DS_Store
+**/Thumbs.db
+**/*.tmp
+**/*.tsbuildinfo
+
+# Non-runtime folders & docs
+air-purifier-firmware
+**/README.md
+**/PRD.md
+docker-compose.yml

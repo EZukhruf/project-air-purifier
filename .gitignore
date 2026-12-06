@@ -9,6 +9,9 @@ build/
 .env.local
 .env.*.local
 
+# Local user database (hasil seed)
+air-purifier-backend/users.json
+
 # Logs & OS files
 npm-debug.log*
 .DS_Store
