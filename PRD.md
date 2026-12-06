@@ -447,41 +447,6 @@ Catatan: perintah sakelar **tidak** di-retain agar tidak di-replay saat reconnec
 NEXT_PUBLIC_API_URL=http://localhost:4000/api
 ```
 
-### Backend (`.env`)
-```
-PORT=4000
-CORS_ORIGIN=http://localhost:3000
-JWT_SECRET=<min 16 karakter>
-USERS_FILE=./users.json
-
-# MQTT
-MQTT_URL=mqtt://127.0.0.1:1883
-MQTT_USER=
-MQTT_PASS=
-MQTT_TOPIC_ROOT=purifier/kelompok1-ap01
-
-# InfluxDB
-INFLUX_URL=
-INFLUX_ORG=
-INFLUX_BUCKET=
-INFLUX_TOKEN=
-
-# Kalibrasi MQ
-MQ_ADC_MAX=4095
-MQ_ADC_VREF=3.3
-MQ_VSUPPLY=5
-MQ_DIVIDER_FACTOR=1.667
-MQ7_R0=...
-MQ135_R0=...
-MQ7_RL_KOHM=10
-MQ135_RL_KOHM=10
-
-# Seed admin
-SEED_ADMIN_USERNAME=...
-SEED_ADMIN_PASSWORD=...   # min 8 karakter
-SEED_ADMIN_ROLE=admin
-```
-
 ### Firmware (di `.ino`)
 - `WIFI_SSID`, `WIFI_PASS`
 - `MQTT_HOST` (`broker.emqx.io`), `MQTT_PORT` (1883)
