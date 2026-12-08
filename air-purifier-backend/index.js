@@ -6,27 +6,47 @@ const bcrypt = require('bcryptjs');
 const mqtt = require('mqtt');
 const { InfluxDB, Point } = require('@influxdata/influxdb-client');
 const { predictAirQuality } = require("./mlClassifier");
+const { getUserByUsername, readUsers, upsertUser } = require('./userStore');
 
 const app = express();
-app.use(cors());
+const allowedOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      // Izinkan request tanpa Origin (healthcheck, curl, server-to-server)
+      if (!origin || allowedOrigins.length === 0 || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+      return callback(new Error(`Origin ${origin} tidak diizinkan oleh CORS`));
+    },
+  })
+);
 app.use(express.json());
 
 const PORT = process.env.PORT || 4000;
-const JWT_SECRET = process.env.JWT_SECRET || 'rahasia-kelompok1';
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET || JWT_SECRET.length < 16) {
+  console.error('[Backend] JWT_SECRET wajib diisi dan minimal 16 karakter');
+  process.exit(1);
+}
 
-// 1. Daftar Pengguna Awal (Bagian 9 & B13 Rancangan Final)
-const USERS = [
-  {
-    username: 'admin',
-    passwordHash: bcrypt.hashSync('admin123', 10),
-    role: 'operator',
-  },
-  {
-    username: 'dosen',
-    passwordHash: bcrypt.hashSync('dosen123', 10),
-    role: 'viewer',
-  },
-];
+// 1. Bootstrap admin awal saat users.json kosong (fresh deploy VPS)
+function bootstrapAdmin() {
+  if (readUsers().length > 0) return;
+  const username = (process.env.SEED_ADMIN_USERNAME || '').trim();
+  const password = (process.env.SEED_ADMIN_PASSWORD || '').trim();
+  if (!username || !password) {
+    console.warn('[Auth] users.json kosong. Jalankan `npm run seed` atau set SEED_ADMIN_*.');
+    return;
+  }
+  upsertUser({ username, password, role: (process.env.SEED_ADMIN_ROLE || 'admin').trim() });
+  console.log(`[Auth] Akun awal dibuat: ${username}`);
+}
+bootstrapAdmin();
 
 // 2. State Terakhir di Memori RAM (untuk respon cepat GET /api/status)
 let latestState = {
@@ -277,11 +297,25 @@ function authMiddleware(req, res, next) {
   }
 }
 
+// 6b. Healthcheck untuk Docker/VPS (HTTP 200)
+function healthHandler(req, res) {
+  res.status(200).json({
+    status: 'ok',
+    uptime: Math.round(process.uptime()),
+    mqtt: mqttClient.connected,
+    influx: Boolean(writeApi),
+    time: new Date().toISOString(),
+  });
+}
+
+app.get('/api/health', healthHandler);
+app.get('/health', healthHandler);
+
 // 7. REST API Endpoints (Bagian 5 Rancangan Final)
 app.post('/api/auth/login', (req, res) => {
   const { username, password } = req.body;
-  const user = USERS.find((u) => u.username === username);
-  if (!user || !bcrypt.compareSync(password, user.passwordHash)) {
+  const user = typeof username === 'string' ? getUserByUsername(username) : null;
+  if (!user || typeof password !== 'string' || !bcrypt.compareSync(password, user.passwordHash)) {
     return res.status(401).json({ message: 'Username atau password salah' });
   }
   const token = jwt.sign({ username: user.username, role: user.role }, JWT_SECRET, {
@@ -295,8 +329,8 @@ app.get('/api/status', authMiddleware, (req, res) => {
 });
 
 app.post('/api/perintah', authMiddleware, (req, res) => {
-  if (req.user.role !== 'operator') {
-    return res.status(403).json({ message: 'Hanya operator yang dapat mengirim perintah' });
+  if (!['operator', 'admin'].includes(req.user.role)) {
+    return res.status(403).json({ message: 'Hanya operator/admin yang dapat mengirim perintah' });
   }
 
   const { target, nilai } = req.body;
@@ -352,6 +386,37 @@ app.get('/api/riwayat/kejadian', authMiddleware, (req, res) => {
   res.json(recentEvents);
 });
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`[Backend] Server berjalan di http://localhost:${PORT}`);
 });
+
+// Graceful shutdown: flush InfluxDB + tutup MQTT
+let isShuttingDown = false;
+async function shutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`[Backend] ${signal} diterima, menutup koneksi...`);
+
+  const forceExit = setTimeout(() => process.exit(1), 10000);
+  forceExit.unref();
+
+  try {
+    mqttClient.end(true);
+  } catch (err) {
+    console.warn('[MQTT] Gagal menutup koneksi:', err.message);
+  }
+
+  try {
+    if (writeApi) {
+      await writeApi.flush();
+      await writeApi.close();
+    }
+  } catch (err) {
+    console.warn('[InfluxDB] Gagal flush/close:', err.message);
+  }
+
+  server.close(() => process.exit(0));
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

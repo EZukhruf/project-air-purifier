@@ -1,4 +1,42 @@
 services:
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: purifier-mosquitto
+    restart: always
+    ports:
+      - "8883:8883" # Port TLS aman untuk ESP32 dari internet (1883 diakses internal oleh backend)
+    volumes:
+      - ./mosquitto/config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - ./mosquitto/config/passwd:/mosquitto/config/passwd:ro
+      - ./mosquitto/config/acl:/mosquitto/config/acl:ro
+      - ./certs:/mosquitto/certs:ro
+      - mosquitto-data:/mosquitto/data
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_sub -h localhost -p 1883 -t '$$SYS/broker/uptime' -C 1 -W 3 >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  influxdb:
+    image: influxdb:2.7-alpine
+    container_name: purifier-influxdb
+    restart: always
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: ${INFLUX_ADMIN_USER:-admin}
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${INFLUX_ADMIN_PASSWORD:?Set INFLUX_ADMIN_PASSWORD di .env}
+      DOCKER_INFLUXDB_INIT_ORG: ${INFLUX_ORG:-kelompok1}
+      DOCKER_INFLUXDB_INIT_BUCKET: ${INFLUX_BUCKET:-purifier}
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUX_TOKEN:?Set INFLUX_TOKEN di .env}
+    volumes:
+      - influxdb-data:/var/lib/influxdb2
+    healthcheck:
+      test: ["CMD", "influx", "ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
   backend:
     build:
       context: ./air-purifier-backend
@@ -8,28 +46,54 @@ services:
     environment:
       NODE_ENV: production
       PORT: "4000"
-      # Override CORS_ORIGIN dari .env agar cocok untuk dev (:3000) & Docker (:80)
-      CORS_ORIGIN: "http://localhost,http://127.0.0.1,http://localhost:80,http://localhost:3000,http://127.0.0.1:3000"
+      MQTT_URL: mqtt://mosquitto:1883
+      INFLUX_URL: http://influxdb:8086
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost}
     env_file:
       - ./air-purifier-backend/.env
-    ports:
-      - "4000:4000"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    depends_on:
+      mosquitto:
+        condition: service_healthy
+      influxdb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
   web:
     build:
       context: ./air-purifier-web
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: http://localhost:4000/api
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api}
     container_name: purifier-web
     restart: always
     environment:
       NODE_ENV: production
       PORT: "3000"
-    ports:
-      - "80:3000"
     depends_on:
       backend:
         condition: service_healthy
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: purifier-nginx
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443" # Membuka akses HTTPS Web Dashboard
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      web:
+        condition: service_started
+
+volumes:
+  mosquitto-data:
+  influxdb-data:

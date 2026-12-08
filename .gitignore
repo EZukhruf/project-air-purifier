@@ -8,6 +8,16 @@ build/
 .env
 .env.local
 .env.*.local
+.env.*
+!.env.example
+
+# Certificates & private keys
+certs/
+*.pem
+*.key
+*.crt
+
+*.md
 
 # Local user database (hasil seed)
 air-purifier-backend/users.json
