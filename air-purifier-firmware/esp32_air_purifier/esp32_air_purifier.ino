@@ -1,4 +1,5 @@
 #include <WiFi.h>
+#include <WiFiClientSecure.h> // Library TLS/SSL ESP32
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <DHT.h>
@@ -10,10 +11,13 @@
 // ==========================================
 // 1. KONFIGURASI LOGIKA RELAY
 // ==========================================
-// HIGH = Relay TERHUBUNG (NYALA / ON)
-// LOW  = Relay TERPUTUS  (MATI  / OFF)
-#define RELAY_ON  HIGH
-#define RELAY_OFF LOW
+// Jika modul relay kamu Active HIGH (Menyala saat HIGH):
+#define RELAY_ON  LOW
+#define RELAY_OFF HIGH
+
+// Catatan: Jika modul relay kamu Active LOW (Menyala saat LOW), ubah menjadi:
+// #define RELAY_ON  LOW
+// #define RELAY_OFF HIGH
 
 // ==========================================
 // 2. KONFIGURASI TERPUSAT & TOPIK MQTT
@@ -24,9 +28,9 @@
 const char* WIFI_SSID     = "test";          // Sesuaikan SSID Wi-Fi kamu
 const char* WIFI_PASS     = "12345678";      // Sesuaikan Password Wi-Fi kamu
 
-// Host Broker EMQX Publik (Port 1883, USER & PASS kosong)
-const char* MQTT_HOST      = "broker.emqx.io";
-const uint16_t MQTT_PORT   = 1883;
+// Host Broker MQTTS VPS Produksi (Port 8883 SSL/TLS)
+const char* MQTT_HOST      = "iot.getcleanair.tech";
+const uint16_t MQTT_PORT   = 8883;
 const char* MQTT_USER      = "";
 const char* MQTT_PASS      = "";
 const char* MQTT_CLIENT_ID = "esp32-" DEVICE_ID "-client";
@@ -51,7 +55,7 @@ const float DUST_SLOPE     = 170.0f;   // Kemiringan pembacaan ug/m3 per Volt
 const int   DUST_SAMPLES   = 8;        // Jumlah sampel rata-rata
 
 // ==========================================
-// 3. PEMETAAN PIN HARDWARE ESP32 (SESUAI RANGKAIAN)
+// 3. PEMETAAN PIN HARDWARE ESP32
 // ==========================================
 #define PIN_DHT         4   // DHT22 Data
 #define PIN_MQ7_ADC     34  // MQ-7 AO (Sensor CO)
@@ -65,13 +69,13 @@ const int   DUST_SAMPLES   = 8;        // Jumlah sampel rata-rata
 #define DHTTYPE DHT22
 DHT dht(PIN_DHT, DHTTYPE);
 
-WiFiClient espClient;
+WiFiClientSecure espClient;
 PubSubClient mqtt(espClient);
 
 // ==========================================
 // 4. VARIABEL STATUS & TIMER NON-BLOCKING
 // ==========================================
-String modeOperasi      = "AUTO"; // "AUTO" (dikendalikan K-Means ML) atau "MANUAL"
+String modeOperasi      = "AUTO"; // "AUTO" atau "MANUAL"
 bool kipasNyala         = false;
 bool uvNyala            = false;
 bool penutupTertutup    = true;
@@ -94,8 +98,9 @@ void terapkanRelay() {
     uvNyala = false;
   }
 
+  // Terapkan sinyal ke relay secara konsisten
   digitalWrite(PIN_RELAY_FAN, kipasNyala ? RELAY_ON : RELAY_OFF);
-  digitalWrite(PIN_RELAY_UV,  uvNyala ? LOW : HIGH);
+  digitalWrite(PIN_RELAY_UV,  uvNyala    ? RELAY_ON : RELAY_OFF);
 }
 
 void publishStatus() {
@@ -162,7 +167,6 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     kipasNyala = (nilaiStr == "ON" || nilaiStr == "1" || nilaiStr == "true");
   }
   else if (topikStr == TOPIC_CMD_UV) {
-    // Nyalakan UV hanya jika perintah ON DAN penutup terdeteksi tertutup rapat
     bool reqUv = (nilaiStr == "ON" || nilaiStr == "1" || nilaiStr == "true");
     uvNyala = (reqUv && penutupTertutup);
   }
@@ -190,7 +194,7 @@ void pastikanMQTT() {
   if (millis() - lastMqttAttempt < 5000) return;
 
   lastMqttAttempt = millis();
-  Serial.print("[MQTT] Menghubungkan ke Broker...");
+  Serial.print("[MQTTS Port 8883] Menghubungkan ke Broker VPS...");
 
   bool terhubung = false;
   if (strlen(MQTT_USER) > 0) {
@@ -200,7 +204,7 @@ void pastikanMQTT() {
   }
 
   if (terhubung) {
-    Serial.println(" Berhasil!");
+    Serial.println(" Berhasil (MQTTS TLS Connected)!");
     mqtt.publish(TOPIC_AVAILABILITY, "online", true);
     mqtt.subscribe(TOPIC_CMD_ALL, 1);
     publishStatus();
@@ -218,6 +222,9 @@ void setup() {
   WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
 
   Serial.begin(115200);
+
+  // Mode Insecure untuk mengabaikan validasi rantai sertifikat root CA manual pada ESP32
+  espClient.setInsecure();
 
   // Turunkan TX Power Wi-Fi agar adaptor/LM2596 tidak drop tegangan
   WiFi.setTxPower(WIFI_POWER_15dBm);
@@ -263,7 +270,7 @@ void loop() {
     publishStatus();
   }
 
-  // Kirim telemetri setiap 3 detik untuk diklasifikasi oleh K-Means ML di Backend
+  // Kirim telemetri setiap 3 detik
   unsigned long now = millis();
   if (now - lastTelemetryMs >= INTERVAL_TELEMETRY) {
     lastTelemetryMs = now;
@@ -282,7 +289,6 @@ void loop() {
       kodeError = "OK";
     }
 
-    // Susun JSON Telemetri sesuai input mlClassifier.js di Backend
     StaticJsonDocument<384> doc;
     doc["adc_debu"]  = lastRawDebuAdc;
     doc["debu_ugm3"] = debu;
