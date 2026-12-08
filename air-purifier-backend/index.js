@@ -5,10 +5,14 @@ const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const mqtt = require('mqtt');
 const { InfluxDB, Point } = require('@influxdata/influxdb-client');
-const { predictAirQuality } = require("./mlClassifier");
+const { predictAirQuality } = require('./mlClassifier');
 const { getUserByUsername, readUsers, upsertUser } = require('./userStore');
 
 const app = express();
+
+// ==========================================
+// 1. KONFIGURASI CORS & EXPRESS
+// ==========================================
 const allowedOrigins = (process.env.CORS_ORIGIN || '')
   .split(',')
   .map((s) => s.trim())
@@ -34,13 +38,13 @@ if (!JWT_SECRET || JWT_SECRET.length < 16) {
   process.exit(1);
 }
 
-// 1. Bootstrap admin awal saat users.json kosong (fresh deploy VPS)
+// Bootstrap admin awal saat users.json kosong (fresh deploy VPS)
 function bootstrapAdmin() {
   if (readUsers().length > 0) return;
   const username = (process.env.SEED_ADMIN_USERNAME || '').trim();
   const password = (process.env.SEED_ADMIN_PASSWORD || '').trim();
   if (!username || !password) {
-    console.warn('[Auth] users.json kosong. Jalankan `npm run seed` atau set SEED_ADMIN_*.');
+    console.warn('[Auth] users.json kosong. Set SEED_ADMIN_* pada file .env.');
     return;
   }
   upsertUser({ username, password, role: (process.env.SEED_ADMIN_ROLE || 'admin').trim() });
@@ -48,7 +52,9 @@ function bootstrapAdmin() {
 }
 bootstrapAdmin();
 
-// 2. State Terakhir di Memori RAM (untuk respon cepat GET /api/status)
+// ==========================================
+// 2. STATE UTAMA DI MEMORI RAM
+// ==========================================
 let latestState = {
   online: false,
   telemetri: {
@@ -68,15 +74,15 @@ let latestState = {
     error: 'OK',
   },
   prediksi: {
-  kelas: 'Aman',
-  kondisi: 'Menunggu data sensor',
-  kluster: 2,
-  statusCode: 0,
+    kelas: 'Aman',
+    kondisi: 'Menunggu data sensor',
+    kluster: 2,
+    statusCode: 0,
   },
   diperbarui: new Date().toISOString(),
 };
 
-// Penyimpanan sementara kejadian di memori (sebagai cadangan jika InfluxDB belum nyala)
+// Log kejadian sementara di memori
 const recentEvents = [];
 
 function addEventLog(jenis, detail, pengguna = 'sistem') {
@@ -99,20 +105,40 @@ function addEventLog(jenis, detail, pengguna = 'sistem') {
   }
 }
 
-// 3. Fungsi Konversi ADC ke ppm (Bagian 7 Rancangan Final)
-function hitungPpmEst(adc, r0, rl, a, b) {
-  if (!r0 || Number(r0) <= 0 || !adc || adc <= 0) return null;
+// ==========================================
+// 3. KALKULASI KONVERSI ADC KE PPM (DENGAN FALLBACK)
+// ==========================================
+function hitungPpmEst(adc, r0, rl = 10, a = 100, b = -1.5) {
+  const r0Num = Number(r0);
+  const adcNum = Number(adc);
+  const rlNum = Number(rl) || 10;
+  const aNum = Number(a);
+  const bNum = Number(b);
+
+  if (!r0Num || r0Num <= 0 || !adcNum || adcNum <= 0 || isNaN(aNum) || isNaN(bNum)) {
+    return null;
+  }
+
   const divider = Number(process.env.MQ_DIVIDER_FACTOR || 1.667);
-  const vPin = (adc / 4095) * 3.3;
+  const vPin = (adcNum / 4095) * 3.3;
   const vOut = vPin * divider;
+
   if (vOut <= 0 || vOut >= 5) return null;
-  const rs = Number(rl) * ((5 - vOut) / vOut);
-  const ratio = rs / Number(r0);
-  const ppm = Number(a) * Math.pow(ratio, Number(b));
+
+  // Hitung Resistansi Sensor (Rs) dalam kOhm
+  const rs = rlNum * ((5 - vOut) / vOut);
+  const ratio = rs / r0Num;
+
+  // Rumus Logaritmik Datasheet: PPM = a * (Rs/R0)^b
+  const ppm = aNum * Math.pow(ratio, bNum);
+  
+  if (isNaN(ppm) || !isFinite(ppm)) return null;
   return Number(ppm.toFixed(2));
 }
 
-// 4. Koneksi ke InfluxDB (Bagian 6 Rancangan Final)
+// ==========================================
+// 4. KONEKSI INFLUXDB 2.x
+// ==========================================
 let writeApi = null;
 let queryApi = null;
 try {
@@ -122,32 +148,14 @@ try {
   });
   writeApi = influx.getWriteApi(process.env.INFLUX_ORG, process.env.INFLUX_BUCKET);
   queryApi = influx.getQueryApi(process.env.INFLUX_ORG);
-  console.log('[InfluxDB] Klien siap.');
+  console.log('[InfluxDB] Klien berhasil terhubung.');
 } catch (err) {
   console.warn('[InfluxDB] Belum terhubung:', err.message);
 }
 
-// // Broker MQTT Lokal untuk pengujian tanpa Azure (Port 1884)
-// const { Aedes } = require('aedes');
-// const aedes = new Aedes({
-//   id: 'broker-lokal-purifier',
-//   concurrency: 100,
-// });
-
-// aedes.on('client', (client) => {
-//   console.log('[Broker Lokal] Perangkat terhubung:', client.id);
-// });
-
-// aedes.on('clientError', (client, err) => {
-//   console.log('[Broker Lokal] Error klien:', err.message);
-// });
-
-// const mqttServer = require('net').createServer(aedes.handle);
-// mqttServer.listen(1883, '0.0.0.0', () => {
-//   console.log('[Broker Lokal] Aktif di semua jaringan (0.0.0.0:1883)');
-// });
-
-// 5. Koneksi ke Broker MQTT (Bagian 4 Rancangan Final)
+// ==========================================
+// 5. KONEKSI & CLIENT MQTT (MOSQUITTO)
+// ==========================================
 const mqttClient = mqtt.connect(process.env.MQTT_URL, {
   username: process.env.MQTT_USER,
   password: process.env.MQTT_PASS,
@@ -170,19 +178,21 @@ mqttClient.on('message', (topic, message) => {
   try {
     if (topic === 'purifier/sti-kel1-ap01/telemetry') {
       const data = JSON.parse(text);
+
+      // Hitung Estimasi PPM dengan Nilai Default Fallback (Datasheet Standard)
       const coPpm = hitungPpmEst(
         data.mq7_adc,
         process.env.MQ7_R0,
-        process.env.MQ7_RL_KOHM,
-        process.env.MQ7_A,
-        process.env.MQ7_B
+        process.env.MQ7_RL_KOHM || 10,
+        process.env.MQ7_A || 99.042,
+        process.env.MQ7_B || -1.518
       );
       const gasPpm = hitungPpmEst(
         data.mq135_adc,
         process.env.MQ135_R0,
-        process.env.MQ135_RL_KOHM,
-        process.env.MQ135_A,
-        process.env.MQ135_B
+        process.env.MQ135_RL_KOHM || 10,
+        process.env.MQ135_A || 116.602,
+        process.env.MQ135_B || -2.769
       );
 
       latestState.telemetri = {
@@ -192,7 +202,6 @@ mqttClient.on('message', (topic, message) => {
       };
 
       // --- INTEGRASI MACHINE LEARNING (K-MEANS) ---
-      // Ambil adc_debu jika dikirim ESP32, atau konversi balik dari debu_ugm3 jika belum ada
       const estimasiAdcDebu =
         data.adc_debu ??
         data.debu_adc ??
@@ -206,30 +215,29 @@ mqttClient.on('message', (topic, message) => {
         hum: data.rh_persen,
       });
 
-      // Simpan hasil prediksi ke latestState agar langsung terbaca oleh GET /api/status
       latestState.prediksi = {
-        kelas: hasilMl.statusText,        // "Aman", "Waspada", atau "Bahaya"
-        kondisi: hasilMl.condition,       // "Udara Bersih", "Lembap / Uap Air", "Bau Kimia / Parfum", atau "Asap Rokok"
-        kluster: hasilMl.clusterId,       // 0, 1, 2, atau 3
-        statusCode: hasilMl.statusCode,   // 0, 1, atau 2
+        kelas: hasilMl.statusText,
+        kondisi: hasilMl.condition,
+        kluster: hasilMl.clusterId,
+        statusCode: hasilMl.statusCode,
       };
 
-      // Jika mode AUTO, kirim perintah otomatis ke ESP32 sesuai topik cmd/{target} yang sudah ada
+      // Kontrol Otomatis jika Mode AUTO
       if (latestState.status.mode === 'AUTO') {
         const targetKipas = hasilMl.recommendedAction.fan ? 'ON' : 'OFF';
-        const targetUv = hasilMl.recommendedAction.uv ? 'ON' : 'OFF';
 
         if (Boolean(latestState.status.kipas) !== hasilMl.recommendedAction.fan) {
           mqttClient.publish('purifier/sti-kel1-ap01/cmd/kipas', targetKipas, { qos: 1, retain: true });
         }
-        // Nyalakan UV hanya jika status Bahaya DAN penutup tertutup (lapisan keamanan tambahan)
+        
+        // Interlock UV: Harus direkomendasikan ML DAN penutup fisik tertutup rapat
         if (Boolean(latestState.status.uv) !== hasilMl.recommendedAction.uv) {
           const amanNyalakanUv = hasilMl.recommendedAction.uv && latestState.status.penutup_tertutup;
           mqttClient.publish('purifier/sti-kel1-ap01/cmd/uv', amanNyalakanUv ? 'ON' : 'OFF', { qos: 1, retain: false });
         }
       }
-      // --- AKHIR INTEGRASI ML ---
 
+      // Tulis ke InfluxDB Time-Series
       if (writeApi) {
         const p = new Point('telemetri')
           .tag('perangkat', 'ap01')
@@ -238,6 +246,10 @@ mqttClient.on('message', (topic, message) => {
           .intField('mq135_adc', Number(data.mq135_adc))
           .floatField('suhu_c', Number(data.suhu_c))
           .floatField('rh_persen', Number(data.rh_persen));
+        
+        if (coPpm !== null) p.floatField('co_ppm_est', coPpm);
+        if (gasPpm !== null) p.floatField('gas_ppm_est', gasPpm);
+
         writeApi.writePoint(p);
 
         const pPred = new Point('prediksi')
@@ -282,7 +294,9 @@ mqttClient.on('message', (topic, message) => {
   }
 });
 
-// 6. Middleware Autentikasi JWT
+// ==========================================
+// 6. MIDDLEWARE AUTH & ENDPOINTS REST API
+// ==========================================
 function authMiddleware(req, res, next) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -297,7 +311,7 @@ function authMiddleware(req, res, next) {
   }
 }
 
-// 6b. Healthcheck untuk Docker/VPS (HTTP 200)
+// Endpoint Healthcheck (Penting untuk Nginx & Docker)
 function healthHandler(req, res) {
   res.status(200).json({
     status: 'ok',
@@ -307,11 +321,10 @@ function healthHandler(req, res) {
     time: new Date().toISOString(),
   });
 }
-
 app.get('/api/health', healthHandler);
 app.get('/health', healthHandler);
 
-// 7. REST API Endpoints (Bagian 5 Rancangan Final)
+// Endpoint Login JWT
 app.post('/api/auth/login', (req, res) => {
   const { username, password } = req.body;
   const user = typeof username === 'string' ? getUserByUsername(username) : null;
@@ -324,10 +337,12 @@ app.post('/api/auth/login', (req, res) => {
   res.json({ token, role: user.role });
 });
 
+// Endpoint Status Utama Real-Time
 app.get('/api/status', authMiddleware, (req, res) => {
   res.json(latestState);
 });
 
+// Endpoint Pengiriman Perintah Aktuator
 app.post('/api/perintah', authMiddleware, (req, res) => {
   if (!['operator', 'admin'].includes(req.user.role)) {
     return res.status(403).json({ message: 'Hanya operator/admin yang dapat mengirim perintah' });
@@ -339,12 +354,12 @@ app.post('/api/perintah', authMiddleware, (req, res) => {
     return res.status(400).json({ message: 'Target atau nilai perintah tidak valid' });
   }
 
-  // Lapisan keamanan tambahan sesuai Bagian 5: tolak UV ON jika perangkat offline
+  // Lapisan keamanan: Tolak UV ON jika perangkat offline
   if (target === 'uv' && String(nilai).toUpperCase() === 'ON' && !latestState.online) {
     return res.status(409).json({ message: 'Perangkat sedang offline, UV ditolak' });
   }
 
-  const retain = target !== 'uv'; // cmd/uv tidak diretain (Bagian 4.4)
+  const retain = target !== 'uv';
   const topic = `purifier/sti-kel1-ap01/cmd/${target}`;
   mqttClient.publish(topic, String(nilai), { qos: 1, retain });
 
@@ -352,6 +367,7 @@ app.post('/api/perintah', authMiddleware, (req, res) => {
   res.status(202).json({ message: 'Perintah diterima', target, nilai });
 });
 
+// Endpoint Riwayat Data Telemetri dari InfluxDB
 app.get('/api/riwayat/telemetri', authMiddleware, async (req, res) => {
   if (!queryApi) return res.json([]);
   const fluxQuery = `
@@ -374,6 +390,8 @@ app.get('/api/riwayat/telemetri', authMiddleware, async (req, res) => {
         debu_ugm3: Number((o.debu_ugm3 || 0).toFixed(1)),
         suhu_c: Number((o.suhu_c || 0).toFixed(1)),
         rh_persen: Number((o.rh_persen || 0).toFixed(1)),
+        co_ppm_est: o.co_ppm_est ? Number(o.co_ppm_est.toFixed(2)) : null,
+        gas_ppm_est: o.gas_ppm_est ? Number(o.gas_ppm_est.toFixed(2)) : null,
       });
     }
     res.json(rows);
@@ -382,15 +400,18 @@ app.get('/api/riwayat/telemetri', authMiddleware, async (req, res) => {
   }
 });
 
+// Endpoint Riwayat Kejadian
 app.get('/api/riwayat/kejadian', authMiddleware, (req, res) => {
   res.json(recentEvents);
 });
 
+// ==========================================
+// 7. JALANKAN SERVER & GRACEFUL SHUTDOWN
+// ==========================================
 const server = app.listen(PORT, () => {
   console.log(`[Backend] Server berjalan di http://localhost:${PORT}`);
 });
 
-// Graceful shutdown: flush InfluxDB + tutup MQTT
 let isShuttingDown = false;
 async function shutdown(signal) {
   if (isShuttingDown) return;
