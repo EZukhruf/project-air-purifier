@@ -273,3 +273,182 @@ mqttClient.on('message', (topic, message) => {
     } else if (topic === 'purifier/sti-kel1-ap01/status') {
       const st = JSON.parse(text);
       latestState.status = st;
+      addEventLog('STATUS', `Mode:${st.mode}, Kipas:${st.kipas}, UV:${st.uv}`, 'esp32');
+
+      if (writeApi) {
+        const p = new Point('status')
+          .tag('perangkat', 'ap01')
+          .stringField('mode', st.mode)
+          .booleanField('kipas', Boolean(st.kipas))
+          .booleanField('uv', Boolean(st.uv))
+          .booleanField('penutup_tertutup', Boolean(st.penutup_tertutup))
+          .stringField('error', st.error || 'OK');
+        writeApi.writePoint(p);
+      }
+    } else if (topic === 'purifier/sti-kel1-ap01/availability') {
+      const isOnline = text.trim() === 'online';
+      latestState.online = isOnline;
+      addEventLog('KONEKSI', `Perangkat ap01 ${isOnline ? 'online' : 'offline'}`, 'broker');
+    } else if (topic === 'purifier/sti-kel1-ap01/prediksi') {
+      const pred = JSON.parse(text);
+      latestState.prediksi = pred;
+
+      if (writeApi) {
+        const p = new Point('prediksi')
+          .tag('perangkat', 'ap01')
+          .stringField('kelas', pred.kelas);
+        writeApi.writePoint(p);
+      }
+    }
+  } catch (err) {
+    console.error('[MQTT] Gagal memproses pesan:', err.message);
+  }
+});
+
+// ==========================================
+// 6. MIDDLEWARE AUTH & ENDPOINTS REST API
+// ==========================================
+function authMiddleware(req, res, next) {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return res.status(401).json({ message: 'Token tidak ditemukan' });
+  }
+  try {
+    const token = authHeader.split(' ')[1];
+    req.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch {
+    return res.status(401).json({ message: 'Token tidak sah atau kedaluwarsa' });
+  }
+}
+
+// Endpoint Healthcheck (Penting untuk Nginx & Docker)
+function healthHandler(req, res) {
+  res.status(200).json({
+    status: 'ok',
+    uptime: Math.round(process.uptime()),
+    mqtt: mqttClient.connected,
+    influx: Boolean(writeApi),
+    time: new Date().toISOString(),
+  });
+}
+app.get('/api/health', healthHandler);
+app.get('/health', healthHandler);
+
+// Endpoint Login JWT
+app.post('/api/auth/login', (req, res) => {
+  const { username, password } = req.body;
+  const user = typeof username === 'string' ? getUserByUsername(username) : null;
+  if (!user || typeof password !== 'string' || !bcrypt.compareSync(password, user.passwordHash)) {
+    return res.status(401).json({ message: 'Username atau password salah' });
+  }
+  const token = jwt.sign({ username: user.username, role: user.role }, JWT_SECRET, {
+    expiresIn: '8h',
+  });
+  res.json({ token, role: user.role });
+});
+
+// Endpoint Status Utama Real-Time
+app.get('/api/status', authMiddleware, (req, res) => {
+  res.json(latestState);
+});
+
+// Endpoint Pengiriman Perintah Aktuator
+app.post('/api/perintah', authMiddleware, (req, res) => {
+  if (!['operator', 'admin'].includes(req.user.role)) {
+    return res.status(403).json({ message: 'Hanya operator/admin yang dapat mengirim perintah' });
+  }
+
+  const { target, nilai } = req.body;
+  const validTargets = ['mode', 'kipas', 'uv', 'ambang_debu'];
+  if (!validTargets.includes(target) || nilai === undefined || nilai === null) {
+    return res.status(400).json({ message: 'Target atau nilai perintah tidak valid' });
+  }
+
+  // Lapisan keamanan: Tolak UV ON jika perangkat offline
+  if (target === 'uv' && String(nilai).toUpperCase() === 'ON' && !latestState.online) {
+    return res.status(409).json({ message: 'Perangkat sedang offline, UV ditolak' });
+  }
+
+  const retain = target !== 'uv';
+  const topic = `purifier/sti-kel1-ap01/cmd/${target}`;
+  mqttClient.publish(topic, String(nilai), { qos: 1, retain });
+
+  addEventLog('PERINTAH', `Target ${target} → ${nilai}`, req.user.username);
+  res.status(202).json({ message: 'Perintah diterima', target, nilai });
+});
+
+// Endpoint Riwayat Data Telemetri dari InfluxDB
+app.get('/api/riwayat/telemetri', authMiddleware, async (req, res) => {
+  if (!queryApi) return res.json([]);
+  const fluxQuery = `
+    from(bucket: "${process.env.INFLUX_BUCKET}")
+      |> range(start: -1h)
+      |> filter(fn: (r) => r._measurement == "telemetri" and r.perangkat == "ap01")
+      |> aggregateWindow(every: 5m, fn: mean, createEmpty: false)
+      |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")
+      |> limit(n: 20)
+  `;
+  try {
+    const rows = [];
+    for await (const { values, tableMeta } of queryApi.iterateRows(fluxQuery)) {
+      const o = tableMeta.toObject(values);
+      rows.push({
+        waktu: new Date(o._time).toLocaleTimeString('id-ID', {
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+        debu_ugm3: Number((o.debu_ugm3 || 0).toFixed(1)),
+        suhu_c: Number((o.suhu_c || 0).toFixed(1)),
+        rh_persen: Number((o.rh_persen || 0).toFixed(1)),
+        co_ppm_est: o.co_ppm_est ? Number(o.co_ppm_est.toFixed(2)) : null,
+        gas_ppm_est: o.gas_ppm_est ? Number(o.gas_ppm_est.toFixed(2)) : null,
+      });
+    }
+    res.json(rows);
+  } catch {
+    res.json([]);
+  }
+});
+
+// Endpoint Riwayat Kejadian
+app.get('/api/riwayat/kejadian', authMiddleware, (req, res) => {
+  res.json(recentEvents);
+});
+
+// ==========================================
+// 7. JALANKAN SERVER & GRACEFUL SHUTDOWN
+// ==========================================
+const server = app.listen(PORT, () => {
+  console.log(`[Backend] Server berjalan di http://localhost:${PORT}`);
+});
+
+let isShuttingDown = false;
+async function shutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`[Backend] ${signal} diterima, menutup koneksi...`);
+
+  const forceExit = setTimeout(() => process.exit(1), 10000);
+  forceExit.unref();
+
+  try {
+    mqttClient.end(true);
+  } catch (err) {
+    console.warn('[MQTT] Gagal menutup koneksi:', err.message);
+  }
+
+  try {
+    if (writeApi) {
+      await writeApi.flush();
+      await writeApi.close();
+    }
+  } catch (err) {
+    console.warn('[InfluxDB] Gagal flush/close:', err.message);
+  }
+
+  server.close(() => process.exit(0));
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
